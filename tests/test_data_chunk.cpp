@@ -221,6 +221,22 @@ bool check_append_erase_and_exception_safety() {
     const Schema schema = make_world_records_schema();
     DataChunk chunk(schema);
 
+    // Explicit 128-byte alignment check on every typed DataChunk::column<T>() pointer
+    const std::uintptr_t col_addrs[] = {
+        reinterpret_cast<std::uintptr_t>(chunk.column<int64_t>(0)),
+        reinterpret_cast<std::uintptr_t>(chunk.column<uint32_t>(1)),
+        reinterpret_cast<std::uintptr_t>(chunk.column<uint32_t>(2)),
+        reinterpret_cast<std::uintptr_t>(chunk.column<int64_t>(3)),
+        reinterpret_cast<std::uintptr_t>(chunk.column<double>(4)),
+    };
+    for (std::size_t c = 0; c < 5; ++c) {
+        if (col_addrs[c] % 128 != 0) {
+            std::fprintf(stderr, "FAIL: DataChunk::column(%zu) address %#llx not 128-byte aligned\n",
+                         c, static_cast<unsigned long long>(col_addrs[c]));
+            return false;
+        }
+    }
+
     if (!chunk.empty() || chunk.is_full() || chunk.size() != 0 ||
         chunk.live_count() != 0 || chunk.column_count() != 5) {
         std::fprintf(stderr, "FAIL: initial DataChunk state mismatch\n");
@@ -292,16 +308,25 @@ bool check_append_erase_and_exception_safety() {
 }
 
 bool check_insert_row_at_and_exception_safety() {
+    struct ModelRow {
+        int64_t id;
+        bool live;
+    };
+
     const Schema schema = make_world_records_schema();
     DataChunk chunk(schema);
+    std::vector<ModelRow> model;
 
-    // Populate 70 rows to span past the first 64-bit bitmask word
+    // Populate 70 sorted rows to span past the first 64-bit bitmask word
     for (int64_t i = 0; i < 70; ++i) {
-        chunk.append_row(make_row(i * 10));
+        const int64_t id = i * 10;
+        chunk.append_row(make_row(id));
+        model.push_back({id, true});
     }
-    chunk.erase_row(5);
-    chunk.erase_row(63);
-    chunk.erase_row(64);
+    for (uint16_t idx : {uint16_t{5}, uint16_t{62}, uint16_t{63}, uint16_t{64}}) {
+        chunk.erase_row(idx);
+        model[idx].live = false;
+    }
 
     // Mid-row type mismatch before shifting must leave every column and mask untouched
     const std::array<PhysicalValue, 5> bad_row = {
@@ -316,10 +341,11 @@ bool check_insert_row_at_and_exception_safety() {
         })) {
         return false;
     }
-    if (chunk.size() != 70 || chunk.live_count() != 67 ||
+    if (chunk.size() != 70 || chunk.live_count() != 66 ||
         chunk.column<int64_t>(0)[2] != 20 ||
         chunk.column<int64_t>(0)[3] != 30 ||
         chunk.live_mask().test(5) ||
+        chunk.live_mask().test(62) ||
         chunk.live_mask().test(63) ||
         chunk.live_mask().test(64)) {
         std::fprintf(stderr, "FAIL: insert_row_at type mismatch partially shifted chunk\n");
@@ -333,22 +359,48 @@ bool check_insert_row_at_and_exception_safety() {
         return false;
     }
 
-    // Insert at front (0), middle across word boundary (64), and end (72)
-    chunk.insert_row_at(0, make_row(-10));
-    // Old row 5 is now at 6; old 63 at 64; old 64 at 65
-    chunk.insert_row_at(64, make_row(625));
-    // Old 63 is now at 65; old 64 at 66
-    chunk.insert_row_at(chunk.size(), make_row(700));
+    auto insert_both = [&](uint16_t pos, int64_t id) {
+        chunk.insert_row_at(pos, make_row(id));
+        model.insert(model.begin() + pos, {id, true});
+    };
 
-    if (chunk.size() != 73 || chunk.live_count() != 70 ||
-        chunk.column<int64_t>(0)[0] != -10 || !chunk.live_mask().test(0) ||
-        chunk.column<int64_t>(0)[6] != 50 || chunk.live_mask().test(6) ||
-        chunk.column<int64_t>(0)[64] != 625 || !chunk.live_mask().test(64) ||
-        chunk.column<int64_t>(0)[65] != 630 || chunk.live_mask().test(65) ||
-        chunk.column<int64_t>(0)[66] != 640 || chunk.live_mask().test(66) ||
-        chunk.column<int64_t>(0)[72] != 700 || !chunk.live_mask().test(72)) {
-        std::fprintf(stderr, "FAIL: insert_row_at ordering or mask shift mismatch\n");
+    // Sorted inserts at pos = 0, pos = 63, pos = 64 (crossing 64-bit word boundary), and end
+    insert_both(0, -10);
+    insert_both(63, 615);
+    insert_both(64, 618);
+    insert_both(chunk.size(), 700);
+
+    uint16_t expected_live = 0;
+    if (chunk.size() != model.size()) {
+        std::fprintf(stderr, "FAIL: insert_row_at size mismatch\n");
         return false;
+    }
+    for (uint16_t i = 0; i < chunk.size(); ++i) {
+        const auto exp = make_row(model[i].id);
+        if (chunk.column<int64_t>(0)[i] != std::get<int64_t>(exp[0]) ||
+            chunk.column<uint32_t>(1)[i] != std::get<uint32_t>(exp[1]) ||
+            chunk.column<uint32_t>(2)[i] != std::get<uint32_t>(exp[2]) ||
+            chunk.column<int64_t>(3)[i] != std::get<int64_t>(exp[3]) ||
+            chunk.column<double>(4)[i] != std::get<double>(exp[4]) ||
+            chunk.live_mask().test(i) != model[i].live) {
+            std::fprintf(stderr, "FAIL: insert_row_at column/mask mismatch at row %u\n", i);
+            return false;
+        }
+        if (i > 0 && chunk.column<int64_t>(0)[i] <= chunk.column<int64_t>(0)[i - 1]) {
+            std::fprintf(stderr, "FAIL: insert_row_at broke sorted key order at row %u\n", i);
+            return false;
+        }
+        if (model[i].live) ++expected_live;
+    }
+    if (chunk.live_count() != expected_live) {
+        std::fprintf(stderr, "FAIL: insert_row_at live_count mismatch\n");
+        return false;
+    }
+    for (uint16_t i = chunk.size(); i < CHUNK_SIZE; ++i) {
+        if (chunk.live_mask().test(i)) {
+            std::fprintf(stderr, "FAIL: insert_row_at tail bit %u is unexpectedly set\n", i);
+            return false;
+        }
     }
 
     // Full chunk overflow on insert_row_at
@@ -431,22 +483,36 @@ bool check_split_into() {
     }
 
     for (uint16_t i = 0; i < 1024; ++i) {
-        if (left.column<int64_t>(0)[i] != i ||
-            left.column<double>(4)[i] != static_cast<double>(i) * 0.5 ||
+        const auto exp_left = make_row(i);
+        if (left.column<int64_t>(0)[i] != std::get<int64_t>(exp_left[0]) ||
+            left.column<uint32_t>(1)[i] != std::get<uint32_t>(exp_left[1]) ||
+            left.column<uint32_t>(2)[i] != std::get<uint32_t>(exp_left[2]) ||
+            left.column<int64_t>(3)[i] != std::get<int64_t>(exp_left[3]) ||
+            left.column<double>(4)[i] != std::get<double>(exp_left[4]) ||
             left.live_mask().test(i) != expected_live[i]) {
             std::fprintf(stderr, "FAIL: split_into left half mismatch at %u\n", i);
             return false;
         }
         const uint16_t orig = static_cast<uint16_t>(i + 1024);
-        if (right.column<int64_t>(0)[i] != orig ||
-            right.column<double>(4)[i] != static_cast<double>(orig) * 0.5 ||
+        const auto exp_right = make_row(orig);
+        if (right.column<int64_t>(0)[i] != std::get<int64_t>(exp_right[0]) ||
+            right.column<uint32_t>(1)[i] != std::get<uint32_t>(exp_right[1]) ||
+            right.column<uint32_t>(2)[i] != std::get<uint32_t>(exp_right[2]) ||
+            right.column<int64_t>(3)[i] != std::get<int64_t>(exp_right[3]) ||
+            right.column<double>(4)[i] != std::get<double>(exp_right[4]) ||
             right.live_mask().test(i) != expected_live[orig]) {
             std::fprintf(stderr, "FAIL: split_into right half mismatch at %u\n", i);
             return false;
         }
     }
 
-    // Verify zeroed tails [1024..2047] for both data buffers and bitmask words [16..31]
+    // Verify zeroed tails [1024..2047] for both data buffers, individual bits, and mask words [16..31]
+    for (uint16_t i = 1024; i < CHUNK_SIZE; ++i) {
+        if (left.live_mask().test(i) || right.live_mask().test(i)) {
+            std::fprintf(stderr, "FAIL: split_into tail bit %u non-zero\n", i);
+            return false;
+        }
+    }
     for (uint32_t c = 0; c < left.column_count(); ++c) {
         const std::size_t es = left.column_buffer(c).elem_size();
         const std::size_t half_bytes = 1024 * es;
