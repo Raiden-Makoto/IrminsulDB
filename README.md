@@ -12,7 +12,7 @@ Every lore concept maps directly to a concrete database systems primitive:
 
 | Lore Concept | Systems Component | Implementation Details |
 | :--- | :--- | :--- |
-| **Irminsul** | Chunked Columnar B+ Tree | Internal nodes route by `entity_id` separator keys and store per-column **Zone Maps** (`[min, max]` bounds). Each leaf node holds one `alignas(128)` columnar `DataChunk` (up to **2,048 rows**), linked horizontally via `next_leaf` pointers. |
+| **Irminsul** | Chunked Columnar B+ Tree | Internal nodes route by `entity_id` separator keys and store per-column **Zone Maps** (`[min, max]` bounds). Each leaf node holds one `alignas(128)` columnar `DataChunk` (up to **2048 rows**), linked horizontally via `next_leaf` pointers. |
 | **Ley Lines** | Push-Based Vectorized Engine | Push-based operator pipelines accelerated with explicit **128-bit ARM64 NEON SIMD** intrinsics (`<arm_neon.h>`), streaming directly across contiguous leaf buffers. |
 | **Memory Erasure** | Zero-Copy Visibility Masking | 256-byte persistent bitmask (`uint64_t live_mask[32]`) per leaf chunk cleared via NEON `vbicq_u64` (no B+ tree node underflow or merging), paired with transient `SelectionVector` (`uint16_t[2048]`) indirection for selective operators. |
 | **The Abyss** | Quantum Decoherence & Fault Engine | 6–10 qubit density-matrix simulator powered by Apple's **Accelerate** BLAS (`cblas_zgemm` / `cblas_cgemm`). Kraus channel entropy spikes govern bit-flip injection into live leaf memory pages. |
@@ -25,11 +25,11 @@ Every lore concept maps directly to a concrete database systems primitive:
 Traditional row-oriented B+ trees interleave columns inside leaf pages, destroying SIMD memory locality. IrminsulDB avoids this tradeoff by elevating the B+ tree leaf unit to an entire columnar chunk:
 
 * **Internal Nodes:** Fixed fanout (e.g., $B = 64$), storing sorted `entity_id` separator keys, child pointers, and per-column `[min, max]` Zone Maps across each child subtree.
-* **Leaf Nodes (`ColumnarLeaf`):** Stores up to `2,048` rows sorted by `entity_id` in separate `alignas(128)` contiguous column arrays, a 256-byte `live_mask`, an active physical row `count`, and a `next_leaf` pointer.
+* **Leaf Nodes (`ColumnarLeaf`):** Stores up to `2048` rows sorted by `entity_id` in separate `alignas(128)` contiguous column arrays, a 256-byte `live_mask`, an active physical row `count`, and a `next_leaf` pointer.
 * **Access Paths:**
   * **Analytical scans (`GROUP BY`, broad `WHERE`):** Jump to the leftmost qualifying leaf (pruning irrelevant subtrees via Zone Maps) and stream sequentially along `next_leaf` at full NEON memory bandwidth.
   * **Point lookups & targeted `ERASE`:** Descend internal nodes in $O(\log_B(N / 2048))$ hops (2–3 hops for 10M rows), binary-search `entity_id` within the single leaf, and clear the row's visibility bit in nanoseconds.
-  * **Inserts & Bulk Load:** Live `INSERT` splits full leaves (`1,024 / 1,024`) and propagates separator keys and Zone Maps upward; bulk loading constructs packed `2,048`-row leaves bottom-up in $O(N)$ time.
+  * **Inserts & Bulk Load:** Live `INSERT` splits full leaves (`1024 / 1024`) and propagates separator keys and Zone Maps upward; bulk loading constructs packed `2048`-row leaves bottom-up in $O(N)$ time.
 
 ---
 
@@ -38,7 +38,7 @@ Traditional row-oriented B+ trees interleave columns inside leaf pages, destroyi
 IrminsulDB uses a zero-dependency, hand-written **lexer → recursive-descent parser → binder → push pipeline planner** supporting a focused analytical subset plus erasure, audit, and chaos commands:
 
 ```sql
--- Insert new world records (triggers leaf split when a chunk exceeds 2,048 rows)
+-- Insert new world records (triggers leaf split when a chunk exceeds 2048 rows)
 INSERT INTO world_records VALUES (42, 3, 9500, 88.5);
 
 -- Vectorized filter and projection (uses B+ tree routing / Zone Map pruning)
@@ -90,7 +90,7 @@ irminsul-db/
 ├── include/irminsul/
 │   ├── storage/
 │   │   ├── schema.hpp            # Column types (INT64, DOUBLE, UINT32 dict IDs) & Table catalog
-│   │   ├── data_chunk.hpp        # 128B-aligned 2,048-row columnar payload, live_mask, SelectionVector
+│   │   ├── data_chunk.hpp        # 128B-aligned 2048-row columnar payload, live_mask, SelectionVector
 │   │   ├── zone_map.hpp          # Per-column [min, max] statistics & predicate pruning helpers
 │   │   ├── bplus_tree.hpp        # Chunked Columnar B+ Tree (internal routing, leaf splits, bulk load)
 │   │   └── table.hpp             # Table wrapper over B+ tree & synthetic world-record generator
@@ -133,11 +133,11 @@ Each phase is self-contained with explicit files and completion criteria so the 
 ### Phase 1: Chunked Columnar B+ Tree & Zone Maps (`Irminsul`)
 * **Goal:** Build the cache-aligned columnar leaf storage, Zone Maps, and B+ tree index structure.
 * **Deliverables:**
-  * `schema.hpp` & `data_chunk.hpp`: Fixed-width types (`INT64`, `DOUBLE`, `UINT32`), `CHUNK_CAPACITY = 2048`, `alignas(128)` contiguous column buffers, persistent `uint64_t live_mask[32]` (256 bytes = 2 Apple Silicon cache lines), and transient `SelectionVector` (`uint16_t indices[2048]`).
+  * `schema.hpp` & `data_chunk.hpp`: Fixed-width types (`INT64`, `DOUBLE`, `UINT32`), `CHUNK_SIZE = 2048`, `alignas(128)` contiguous column buffers, persistent `uint64_t live_mask[32]` (256 bytes = 2 Apple Silicon cache lines), and transient `SelectionVector` (`uint16_t indices[2048]`).
   * `zone_map.hpp`: Per-column `[min, max]` structs updated on insert/split with predicate overlap checks (`may_match`).
   * `bplus_tree.hpp` & `table.hpp`: Chunked Columnar B+ Tree supporting:
-    1. Bottom-up $O(N)$ **bulk loading** into 100%-packed 2,048-row leaves.
-    2. Live **`insert()`** with sorted leaf placement, `1,024 / 1,024` leaf splitting, internal node splitting, and Zone Map propagation.
+    1. Bottom-up $O(N)$ **bulk loading** into 100%-packed 2048-row leaves.
+    2. Live **`insert()`** with sorted leaf placement, `1024 / 1024` leaf splitting, internal node splitting, and Zone Map propagation.
     3. Point lookup (`find_key`), range traversal (`scan_range`), and Zone Map-pruned leaf iteration (`scan_pruned`).
 * **Done when:** Unit tests verify 128-byte buffer alignment, sorted key invariants across multi-level splits (100k+ random inserts), leaf sibling chain integrity, and accurate Zone Map subtree pruning.
 
@@ -190,5 +190,5 @@ Each phase is self-contained with explicit files and completion criteria so the 
 
 * **128-Byte Cache Alignment:** Apple Silicon L1/L2 cache lines are 128 bytes (unlike x86's 64 bytes). All leaf column vectors and visibility masks use `alignas(128)` to avoid false sharing and split cache-line loads.
 * **Logical Masking Eliminates B+ Tree Underflow:** Because `ERASE` mutates only the 256-byte `live_mask`, the B+ tree never merges or rebalances underflowing leaves, keeping the implementation lean and preserving raw records for Descender audits.
-* **Tail Masking on Split Leaves:** Leaves created via live `INSERT` splits hold between `1,024` and `2,048` physical rows (`count <= 2048`). Unused tail slots beyond `count` remain zeroed in `live_mask` so NEON kernels can safely execute branchless 128-bit vector loads across the full buffer without out-of-bounds reads or scalar tail loops.
+* **Tail Masking on Split Leaves:** Leaves created via live `INSERT` splits hold between `1024` and `2048` physical rows (`count <= 2048`). Unused tail slots beyond `count` remain zeroed in `live_mask` so NEON kernels can safely execute branchless 128-bit vector loads across the full buffer without out-of-bounds reads or scalar tail loops.
 * **CRC32 vs. SHA-256 Split:** CRC32 is linear and not cryptographically collision-resistant; it is used strictly for fast accidental bit-rot scrubbing, while hardware SHA-256 secures the Descender Merkle B+ Tree roots against tampering.

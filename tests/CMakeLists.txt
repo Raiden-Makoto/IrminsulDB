@@ -15,3 +15,12 @@ target_link_libraries(test_schema PRIVATE
 )
 
 add_test(NAME schema COMMAND test_schema)
+
+add_executable(test_data_chunk
+    test_data_chunk.cpp
+)
+target_link_libraries(test_data_chunk PRIVATE
+    irminsul_core
+)
+
+add_test(NAME data_chunk COMMAND test_data_chunk)
