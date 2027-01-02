@@ -33,3 +33,12 @@ target_link_libraries(test_zone_map PRIVATE
 )
 
 add_test(NAME zone_map COMMAND test_zone_map)
+
+add_executable(test_bplus_tree
+    test_bplus_tree.cpp
+)
+target_link_libraries(test_bplus_tree PRIVATE
+    irminsul_core
+)
+
+add_test(NAME bplus_tree COMMAND test_bplus_tree)
